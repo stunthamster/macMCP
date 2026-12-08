@@ -1,3 +1,24 @@
+# Release: builds MacMCP for Apple silicon (arm64 only), signs it, and publishes a GitHub Release
+# with one tarball (MacMCP, README.md, LICENSE) plus a SHA-256 checksum file.
+#
+# Signing
+#   Without the secrets below the binary is ad-hoc signed with the hardened runtime (as before) and
+#   is NOT notarised. When ALL of them are set as repository/environment secrets it is signed with a
+#   Developer ID Application certificate (hardened runtime, secure timestamp) and notarised with
+#   notarytool. Setting only some of them fails the run rather than silently shipping ad-hoc.
+#   None of these secrets are assumed to exist yet.
+#
+#   MACOS_DEVELOPER_ID_P12_BASE64    base64 of a .p12 export of the "Developer ID Application"
+#                                    certificate and its private key (`base64 -i cert.p12`)
+#   MACOS_DEVELOPER_ID_P12_PASSWORD  password of that .p12
+#   NOTARY_API_KEY_P8_BASE64         base64 of an App Store Connect API key (AuthKey_XXXXXXXXXX.p8)
+#                                    with access to notarisation
+#   NOTARY_API_KEY_ID                that key's Key ID
+#   NOTARY_API_ISSUER_ID             the App Store Connect Issuer ID (UUID)
+#
+#   A bare command-line Mach-O cannot be stapled (only bundles, disk images and installer packages
+#   can), so the notarisation ticket is not embedded: Gatekeeper looks it up online on first run.
+
 name: Release
 
 on:
@@ -5,116 +26,264 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
+# Nothing by default; the job below asks only for what it needs.
+permissions: {}
+
+env:
+  # Xcode on the runner image to build with (selected via DEVELOPER_DIR below). Must match an
+  # /Applications/Xcode_<version>.app on the image; see the image README linked at `runs-on`.
+  XCODE_VERSION: "27.2"
+
+defaults:
+  run:
+    # Every `run:` step: no profile/rc files, exit on error, unset variables and pipe failures.
+    shell: bash --noprofile --norc -euo pipefail {0}
 
 jobs:
   build-and-release:
     name: Build & Release
-    runs-on: macos-15
+    # Package.swift targets macOS 27 only and the product is Apple silicon only.
+    # `xcode-27` is GitHub's hosted arm64 image running macOS 27 with Xcode 27.x (macOS 27 SDK):
+    # https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+    # Keep in sync with test.yml.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    permissions:
+      contents: write # gh release create
+    env:
+      TAG_NAME: ${{ github.ref_name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          app="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::$app is not installed on this runner image. Installed:"
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Cache SPM dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .build/repositories
             .build/artifacts
-          key: ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-spm-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            ${{ runner.os }}-spm-
+            ${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-spm-
 
-      - name: Show Swift version
-        run: swift --version
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Validate tag
+        run: |
+          # The tag becomes part of file names and release arguments: allow only a safe character set
+          # (no '/', spaces or shell metacharacters).
+          if [[ ! "$TAG_NAME" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]]; then
+            echo "::error::tag '$TAG_NAME' must start with v<digit> and contain only [0-9A-Za-z._+-]"
+            exit 1
+          fi
+          echo "VERSION=$TAG_NAME" >> "$GITHUB_ENV"
 
       - name: Run tests
         run: swift test
 
       - name: Build release (arm64)
-        run: swift build -c release --arch arm64
-
-      - name: Save arm64 binary
-        run: cp .build/release/MacMCP /tmp/MacMCP-arm64
-
-      - name: Build release (x86_64)
-        run: swift build -c release --arch x86_64
-
-      - name: Save x86_64 binary
-        run: cp .build/release/MacMCP /tmp/MacMCP-x86_64
-
-      - name: Create universal binary
         run: |
-          lipo -create /tmp/MacMCP-arm64 /tmp/MacMCP-x86_64 -output /tmp/MacMCP
-          lipo -info /tmp/MacMCP
+          swift build -c release --arch arm64
+          bin_dir="$(swift build -c release --arch arm64 --show-bin-path)"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          cp "$bin_dir/MacMCP" "$dist/MacMCP"
+          description="$(file -b "$dist/MacMCP")"
+          echo "$description"
+          if [[ "$description" != "Mach-O 64-bit executable arm64" ]]; then
+            echo "::error::expected a thin arm64 executable, got: $description"
+            exit 1
+          fi
+          echo "MACMCP_BIN=$dist/MacMCP" >> "$GITHUB_ENV"
 
-      - name: Strip binaries
+      - name: Strip binary
+        run: strip "$MACMCP_BIN"
+
+      - name: Choose signing mode
+        id: signing
+        env:
+          # Only whether each secret is set reaches this step, not its value.
+          HAS_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
+          HAS_P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD != '' }}
+          HAS_NOTARY_KEY: ${{ secrets.NOTARY_API_KEY_P8_BASE64 != '' }}
+          HAS_NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID != '' }}
+          HAS_NOTARY_ISSUER: ${{ secrets.NOTARY_API_ISSUER_ID != '' }}
         run: |
-          strip /tmp/MacMCP
-          strip /tmp/MacMCP-arm64
-          strip /tmp/MacMCP-x86_64
+          names=(MACOS_DEVELOPER_ID_P12_BASE64 MACOS_DEVELOPER_ID_P12_PASSWORD
+                 NOTARY_API_KEY_P8_BASE64 NOTARY_API_KEY_ID NOTARY_API_ISSUER_ID)
+          flags=("$HAS_P12" "$HAS_P12_PASSWORD" "$HAS_NOTARY_KEY" "$HAS_NOTARY_KEY_ID" "$HAS_NOTARY_ISSUER")
+          missing=()
+          for i in "${!names[@]}"; do
+            if [[ "${flags[$i]}" != "true" ]]; then
+              missing+=("${names[$i]}")
+            fi
+          done
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            mode=developer-id
+          elif [[ ${#missing[@]} -eq ${#names[@]} ]]; then
+            mode=adhoc
+            echo "::warning::Developer ID secrets not configured: ad-hoc signing, no notarisation."
+          else
+            echo "::error::Developer ID signing is partly configured; missing secrets: ${missing[*]}"
+            exit 1
+          fi
+          echo "Signing mode: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
-      - name: Ad-hoc code sign
+      - name: Import Developer ID certificate
+        id: keychain
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
         run: |
-          codesign --force --sign - --options runtime /tmp/MacMCP
-          codesign --force --sign - --options runtime /tmp/MacMCP-arm64
-          codesign --force --sign - --options runtime /tmp/MacMCP-x86_64
-          codesign --verify --verbose /tmp/MacMCP
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          p12="$RUNNER_TEMP/developer-id.p12"
+          trap 'rm -f "$p12"' EXIT
 
-      - name: Set version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$p12" -k "$keychain" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
 
-      - name: Package universal binary
+          # Prepend the temporary keychain to the user search list so the certificate chain resolves.
+          existing=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line//\"/}"
+            if [[ -n "$line" ]]; then
+              existing+=("$line")
+            fi
+          done < <(security list-keychains -d user)
+          # (${arr[@]+...} keeps empty arrays safe under `set -u` in the runner's bash 3.2.)
+          security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+
+          identities="$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: / { print $2 }')"
+          count="$(printf '%s\n' "$identities" | grep -c . || true)"
+          if [[ "$count" -ne 1 ]]; then
+            echo "::error::expected exactly one valid 'Developer ID Application' identity in the .p12, found $count"
+            exit 1
+          fi
+          echo "path=$keychain" >> "$GITHUB_OUTPUT"
+          echo "identity=$identities" >> "$GITHUB_OUTPUT"
+
+      - name: Code sign
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          SIGNING_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          SIGNING_KEYCHAIN: ${{ steps.keychain.outputs.path }}
         run: |
-          mkdir -p staging
-          cp /tmp/MacMCP staging/
-          cp README.md staging/
-          cp LICENSE staging/
-          cd staging
-          tar czf "../MacMCP-${VERSION}-macos-universal.tar.gz" .
-          cd ..
+          case "$SIGNING_MODE" in
+            developer-id)
+              codesign --force --options runtime --timestamp \
+                --identifier com.stunthamster.macmcp --entitlements Support/MacMCP.entitlements \
+                --sign "$SIGNING_IDENTITY" --keychain "$SIGNING_KEYCHAIN" "$MACMCP_BIN"
+              ;;
+            adhoc)
+              codesign --force --options runtime \
+                --identifier com.stunthamster.macmcp --entitlements Support/MacMCP.entitlements \
+                --sign - "$MACMCP_BIN"
+              ;;
+            *)
+              echo "::error::unknown signing mode '$SIGNING_MODE'"
+              exit 1
+              ;;
+          esac
+          codesign --verify --strict --verbose=2 "$MACMCP_BIN"
+          codesign --display --verbose=2 "$MACMCP_BIN"
 
-      - name: Package arch-specific binaries
+      - name: Smoke test signed binary
+        run: bash .github/scripts/smoke-test.sh "$MACMCP_BIN"
+
+      - name: Notarise
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
         run: |
-          # arm64
-          mkdir -p staging-arm64
-          cp /tmp/MacMCP-arm64 staging-arm64/MacMCP
-          cp README.md staging-arm64/
-          cp LICENSE staging-arm64/
-          cd staging-arm64
-          tar czf "../MacMCP-${VERSION}-macos-arm64.tar.gz" .
-          cd ..
+          key="$RUNNER_TEMP/notary-key.p8"
+          submission="$RUNNER_TEMP/MacMCP-notarise.zip"
+          result="$RUNNER_TEMP/notary-result.json"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$NOTARY_KEY_BASE64" | base64 --decode > "$key"
+          auth=(--key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
 
-          # x86_64
-          mkdir -p staging-x86_64
-          cp /tmp/MacMCP-x86_64 staging-x86_64/MacMCP
-          cp README.md staging-x86_64/
-          cp LICENSE staging-x86_64/
-          cd staging-x86_64
-          tar czf "../MacMCP-${VERSION}-macos-x86_64.tar.gz" .
-          cd ..
+          # notarytool takes a zip, disk image or package, not a bare binary.
+          ditto -c -k --keepParent "$MACMCP_BIN" "$submission"
 
-      - name: Generate and verify checksums
+          submit_status=0
+          xcrun notarytool submit "$submission" "${auth[@]}" \
+            --wait --timeout 30m --output-format json > "$result" || submit_status=$?
+          cat "$result"
+          status="$(jq -r '.status // empty' "$result")"
+          id="$(jq -r '.id // empty' "$result")"
+          if [[ "$submit_status" -ne 0 || "$status" != "Accepted" ]]; then
+            echo "::error::notarisation failed (notarytool exit $submit_status, status '${status:-unknown}')"
+            if [[ -n "$id" ]]; then
+              xcrun notarytool log "$id" "${auth[@]}" || true
+            fi
+            exit 1
+          fi
+          # No `stapler staple`: a bare Mach-O cannot carry a stapled ticket (see header).
+
+      - name: Package
         run: |
-          shasum -a 256 MacMCP-${VERSION}-*.tar.gz > checksums-${VERSION}.txt
-          cat checksums-${VERSION}.txt
-          shasum -a 256 -c checksums-${VERSION}.txt
+          staging="$RUNNER_TEMP/staging"
+          mkdir -p "$staging"
+          cp "$MACMCP_BIN" README.md LICENSE "$staging/"
+          tarball="MacMCP-${VERSION}-macos-arm64.tar.gz"
+          # COPYFILE_DISABLE keeps macOS tar from adding AppleDouble (._*) entries.
+          COPYFILE_DISABLE=1 tar -czf "$tarball" -C "$staging" MacMCP README.md LICENSE
+          tar -tzvf "$tarball"
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+
+      - name: Generate and verify checksum
+        run: |
+          checksums="checksums-${VERSION}.txt"
+          shasum -a 256 "$TARBALL" > "$checksums"
+          cat "$checksums"
+          shasum -a 256 -c "$checksums"
+          echo "CHECKSUMS=$checksums" >> "$GITHUB_ENV"
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_VERSION: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          PRERELEASE_FLAG=""
-          if [[ "$TAG_VERSION" == *"-alpha"* ]] || [[ "$TAG_VERSION" == *"-beta"* ]] || [[ "$TAG_VERSION" == *"-rc"* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+          prerelease=()
+          if [[ "$TAG_NAME" == *-alpha* || "$TAG_NAME" == *-beta* || "$TAG_NAME" == *-rc* ]]; then
+            prerelease=(--prerelease)
           fi
-          gh release create "$TAG_VERSION" \
-            --title "MacMCP $TAG_VERSION" \
+          gh release create "$TAG_NAME" \
+            --verify-tag \
+            --title "MacMCP $TAG_NAME" \
             --generate-notes \
-            $PRERELEASE_FLAG \
-            MacMCP-${TAG_VERSION}-macos-universal.tar.gz \
-            MacMCP-${TAG_VERSION}-macos-arm64.tar.gz \
-            MacMCP-${TAG_VERSION}-macos-x86_64.tar.gz \
-            checksums-${TAG_VERSION}.txt
+            ${prerelease[@]+"${prerelease[@]}"} \
+            "$TARBALL" \
+            "$CHECKSUMS"
+
+      - name: Remove signing keychain
+        if: always() && steps.keychain.outputs.path != ''
+        env:
+          SIGNING_KEYCHAIN: ${{ steps.keychain.outputs.path }}
+        run: security delete-keychain "$SIGNING_KEYCHAIN" || true

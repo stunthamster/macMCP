@@ -1,64 +1,132 @@
 enum MessagesScript {
-    static func list(accountName: String, mailboxName: String, limit: Int, offset: Int) -> String {
-        let safeAccount = InputValidation.escapeForAppleScript(accountName)
-        let safeMailbox = InputValidation.escapeForAppleScript(mailboxName)
-        let startIdx = offset + 1
-        let endIdx = offset + limit
+    /// Largest page `mail_list_messages` accepts.
+    static let maxLimit = 100
+    /// At most this many messages per call get a body preview (each needs its full body loaded).
+    static let maxPreviews = 10
+    /// Characters of body text fetched per preview.
+    static let previewChars = 200
 
-        return """
-        \(AppleScriptHelpers.escapeForJSON)
-
-        tell application "Mail"
-            set mb to mailbox "\(safeMailbox)" of account "\(safeAccount)"
-            set msgCount to count of messages of mb
-            set startIdx to \(startIdx)
-            set endIdx to \(endIdx)
-            if endIdx > msgCount then set endIdx to msgCount
-            if startIdx > msgCount then
-                return "[]"
-            end if
-
-            set jsonResult to "["
-            set isFirst to true
-            set msgs to messages startIdx thru endIdx of mb
-            repeat with m in msgs
-                if not isFirst then set jsonResult to jsonResult & ","
-                set isFirst to false
-
-                set subj to my escapeForJSON(subject of m)
-                set sndr to my escapeForJSON(sender of m)
-                set msgId to id of m
-                set isRead to read status of m
-                set isFlagged to flagged status of m
-
-                -- Snippet: first 200 chars of body for triage
-                set snippetText to ""
-                try
-                    set bodyText to content of m
-                    if (count of bodyText) > 200 then
-                        set snippetText to text 1 thru 200 of bodyText
-                    else
-                        set snippetText to bodyText
-                    end if
-                end try
-                set snippetText to my escapeForJSON(snippetText)
-
-                -- Date as ISO 8601 string
-                set dateRecv to date received of m
-                set dateStr to my escapeForJSON((dateRecv as «class isot» as string))
-
-                set jsonResult to jsonResult & "{\\"id\\": " & msgId
-                set jsonResult to jsonResult & ", \\"subject\\": \\"" & subj & "\\""
-                set jsonResult to jsonResult & ", \\"sender\\": \\"" & sndr & "\\""
-                set jsonResult to jsonResult & ", \\"dateReceived\\": \\"" & dateStr & "\\""
-                set jsonResult to jsonResult & ", \\"isRead\\": " & isRead
-                set jsonResult to jsonResult & ", \\"isFlagged\\": " & isFlagged
-                set jsonResult to jsonResult & ", \\"snippet\\": \\"" & snippetText & "\\""
-                set jsonResult to jsonResult & "}"
-            end repeat
-            set jsonResult to jsonResult & "]"
-            return jsonResult
-        end tell
-        """
+    /// List a page of a mailbox.
+    ///
+    /// argv: 1 account, 2 mailbox, 3 first index (1-based), 4 count wanted, 5 number of previews,
+    /// 6 preview length.
+    ///
+    /// Each property is fetched for the whole range in one Apple event
+    /// (`subject of messages a thru b of mb`) and the parallel lists are zipped in Swift
+    /// (`MessageListPayload.zipped()`). The id list is read before and after the property reads;
+    /// if it changed (new mail shifted the indexes) the reads are retried, and after three tries
+    /// the payload is marked `unstable`.
+    static func list(accountName: String, mailboxName: String, offset: Int, limit: Int, previews: Int) -> MailScript {
+        let previewCount = max(0, min(previews, maxPreviews, limit))
+        return MailScript(
+            source: source,
+            arguments: [
+                accountName,
+                mailboxName,
+                String(offset + 1),
+                String(limit),
+                String(previewCount),
+                String(previewChars),
+            ],
+            timeout: previewCount > 0 ? MailTimeouts.listWithPreviews : MailTimeouts.list
+        )
     }
+
+    static let source = MailScriptLibrary.compose(#"""
+    on run argv
+    	set acctName to item 1 of argv
+    	set mbName to item 2 of argv
+    	set startIdx to (item 3 of argv) as integer
+    	set wantedCount to (item 4 of argv) as integer
+    	set previewCount to (item 5 of argv) as integer
+    	set previewChars to (item 6 of argv) as integer
+
+    	set msgIDs to {}
+    	set subjectList to {}
+    	set senderList to {}
+    	set dateList to {}
+    	set readList to {}
+    	set flaggedList to {}
+    	set flagIndexList to {}
+    	set previewList to {}
+    	set isStable to true
+
+    	tell application "Mail"
+    		set mb to mailbox mbName of account acctName
+    		set totalCount to count of messages of mb
+    		set endIdx to startIdx + wantedCount - 1
+    		if endIdx > totalCount then set endIdx to totalCount
+    		if startIdx <= endIdx then
+    			set attempt to 0
+    			repeat
+    				set attempt to attempt + 1
+    				set msgIDs to my asList(id of messages startIdx thru endIdx of mb)
+    				set n to count of msgIDs
+    				try
+    					set subjectList to my asList(subject of messages startIdx thru endIdx of mb)
+    				on error
+    					set subjectList to my blanks(n)
+    				end try
+    				try
+    					set senderList to my asList(sender of messages startIdx thru endIdx of mb)
+    				on error
+    					set senderList to my blanks(n)
+    				end try
+    				try
+    					set dateList to my asList(date received of messages startIdx thru endIdx of mb)
+    				on error
+    					set dateList to my blanks(n)
+    				end try
+    				try
+    					set readList to my asList(read status of messages startIdx thru endIdx of mb)
+    				on error
+    					set readList to my blanks(n)
+    				end try
+    				try
+    					set flaggedList to my asList(flagged status of messages startIdx thru endIdx of mb)
+    				on error
+    					set flaggedList to my blanks(n)
+    				end try
+    				try
+    					set flagIndexList to my asList(flag index of messages startIdx thru endIdx of mb)
+    				on error
+    					set flagIndexList to my blanks(n)
+    				end try
+    				set idsAfter to my asList(id of messages startIdx thru endIdx of mb)
+    				if idsAfter = msgIDs then exit repeat
+    				if attempt >= 3 then
+    					set isStable to false
+    					exit repeat
+    				end if
+    			end repeat
+
+    			set previewEnd to startIdx + previewCount - 1
+    			if previewEnd > endIdx then set previewEnd to endIdx
+    			repeat with i from startIdx to previewEnd
+    				set previewText to missing value
+    				try
+    					set msgRef to message i of mb
+    					if (id of msgRef) = (item (i - startIdx + 1) of msgIDs) then
+    						set bodyText to (content of msgRef) as text
+    						if (count of bodyText) > previewChars then set bodyText to text 1 thru previewChars of bodyText
+    						set previewText to bodyText
+    					end if
+    				end try
+    				set end of previewList to previewText
+    			end repeat
+    		end if
+    	end tell
+
+    	set json to "{\"total\":" & totalCount & ",\"start\":" & startIdx & ",\"stable\":" & my jsonScalar(isStable)
+    	set json to json & ",\"ids\":" & my jsonScalarList(msgIDs)
+    	set json to json & ",\"subjects\":" & my jsonStringList(subjectList)
+    	set json to json & ",\"senders\":" & my jsonStringList(senderList)
+    	set json to json & ",\"dates\":" & my jsonDateList(dateList)
+    	set json to json & ",\"read\":" & my jsonScalarList(readList)
+    	set json to json & ",\"flagged\":" & my jsonScalarList(flaggedList)
+    	set json to json & ",\"flagIndex\":" & my jsonScalarList(flagIndexList)
+    	set json to json & ",\"previews\":" & my jsonStringList(previewList) & "}"
+    	return json
+    end run
+    """#)
 }

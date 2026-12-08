@@ -1,0 +1,7 @@
+# actionlint configuration.
+# `xcode-27` is a GitHub-hosted runner label (macOS 27 + Xcode 27, arm64), see
+# https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+# actionlint 1.7.12's built-in label list predates it, so declare it here.
+self-hosted-runner:
+  labels:
+    - xcode-27

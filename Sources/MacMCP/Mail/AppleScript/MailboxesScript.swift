@@ -1,29 +1,23 @@
 enum MailboxesScript {
-    static func list(accountName: String) -> String {
-        let safeName = InputValidation.escapeForAppleScript(accountName)
-        return """
-        \(AppleScriptHelpers.escapeForJSON)
-
-        tell application "Mail"
-            set jsonResult to "["
-            set acct to account "\(safeName)"
-            set mboxes to every mailbox of acct
-            set isFirst to true
-            repeat with mb in mboxes
-                if not isFirst then set jsonResult to jsonResult & ","
-                set isFirst to false
-
-                set mbName to my escapeForJSON(name of mb)
-                set mbUnread to unread count of mb
-
-                set jsonResult to jsonResult & "{\\"name\\": \\"" & mbName & "\\""
-                set jsonResult to jsonResult & ", \\"unreadCount\\": " & mbUnread
-                set jsonResult to jsonResult & ", \\"accountName\\": \\"" & my escapeForJSON(name of acct) & "\\""
-                set jsonResult to jsonResult & "}"
-            end repeat
-            set jsonResult to jsonResult & "]"
-            return jsonResult
-        end tell
-        """
+    /// Names and unread counts of every mailbox of one account, fetched as two bulk events.
+    /// argv: 1 account name.
+    static func list(accountName: String) -> MailScript {
+        MailScript(source: source, arguments: [accountName], timeout: MailTimeouts.short)
     }
+
+    static let source = MailScriptLibrary.compose(#"""
+    on run argv
+    	set acctName to item 1 of argv
+    	tell application "Mail"
+    		set acctRef to account acctName
+    		set boxNames to my asList(name of every mailbox of acctRef)
+    		try
+    			set boxUnread to my asList(unread count of every mailbox of acctRef)
+    		on error
+    			set boxUnread to my blanks(count of boxNames)
+    		end try
+    	end tell
+    	return "{\"names\":" & my jsonStringList(boxNames) & ",\"unread\":" & my jsonScalarList(boxUnread) & "}"
+    end run
+    """#)
 }

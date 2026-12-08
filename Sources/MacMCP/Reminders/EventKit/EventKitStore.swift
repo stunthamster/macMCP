@@ -1,30 +1,27 @@
 @preconcurrency import EventKit
 import Foundation
 
-actor EventKitStore {
+/// EventKit-backed Reminders store. Converts `EKReminder`/`EKCalendar` to plain snapshots at
+/// once; all decision logic (dates, alarms, filtering, guards) lives in pure helpers so it can
+/// be tested without an `EKEventStore`.
+///
+/// NOTE: nothing in this file is exercised by the automated tests — it needs the real store.
+actor EventKitStore: RemindersBackend {
     private let store = EKEventStore()
-    private let dateFormatter: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
 
     // MARK: - Authorization
 
     func requestAccess() async throws {
         let status = EKEventStore.authorizationStatus(for: .reminder)
         switch status {
-        case .fullAccess, .authorized:
+        case .fullAccess:
             return
         case .restricted:
             throw EventKitError.accessRestricted
         case .denied:
             throw EventKitError.permissionDenied
         case .notDetermined, .writeOnly:
-            let granted = try await store.requestFullAccessToReminders()
-            if !granted {
-                throw EventKitError.permissionDenied
-            }
+            fallthrough
         @unknown default:
             let granted = try await store.requestFullAccessToReminders()
             if !granted {
@@ -35,398 +32,261 @@ actor EventKitStore {
 
     // MARK: - Lists
 
-    func resolveListIDByName(_ name: String) -> String? {
-        let calendars = store.calendars(for: .reminder)
-        return calendars.first(where: { $0.title.lowercased() == name.lowercased() })?.calendarIdentifier
-    }
-
     func fetchLists() -> [ReminderList] {
-        let calendars = store.calendars(for: .reminder)
-        return calendars.map { cal in
-            ReminderList(
-                id: cal.calendarIdentifier,
-                title: cal.title,
-                color: cal.cgColor.flatMap { hexColor(from: $0) },
-                isShared: isReadOnly(cal),
-                reminderCount: 0, // populated below if needed
-                incompleteCount: 0
-            )
-        }
+        store.calendars(for: .reminder).map(mapList)
     }
 
-    func fetchListsWithCounts() async throws -> [ReminderList] {
-        let calendars = store.calendars(for: .reminder)
-        var results: [ReminderList] = []
-
-        for cal in calendars {
-            let predicate = store.predicateForReminders(in: [cal])
-            let allReminders = try await fetchRemindersRaw(matching: predicate)
-            let incomplete = allReminders.filter { !$0.isCompleted }
-
-            results.append(ReminderList(
-                id: cal.calendarIdentifier,
-                title: cal.title,
-                color: cal.cgColor.flatMap { hexColor(from: $0) },
-                isShared: isReadOnly(cal),
-                reminderCount: allReminders.count,
-                incompleteCount: incomplete.count
-            ))
-        }
-        return results
+    func defaultListID() -> String? {
+        store.defaultCalendarForNewReminders()?.calendarIdentifier
     }
 
     func createList(name: String) throws -> ReminderList {
         let calendar = EKCalendar(for: .reminder, eventStore: store)
         calendar.title = name
-
-        // Use the default source for reminders
-        guard let source = defaultReminderSource() else {
-            throw EventKitError.saveFailed(underlying: NSError(domain: "macMCP", code: 1, userInfo: [NSLocalizedDescriptionKey: "No reminder source available"]))
+        guard let source = reminderSourceForNewList() else {
+            throw EventKitError.saveFailed(underlying: NSError(domain: "macMCP", code: 1, userInfo: [NSLocalizedDescriptionKey: "No account that supports reminder lists is available"]))
         }
         calendar.source = source
-
         do {
             try store.saveCalendar(calendar, commit: true)
         } catch {
             throw EventKitError.saveFailed(underlying: error)
         }
-
-        return ReminderList(
-            id: calendar.calendarIdentifier,
-            title: calendar.title,
-            color: nil,
-            isShared: false,
-            reminderCount: 0,
-            incompleteCount: 0
-        )
+        return mapList(calendar)
     }
 
-    func deleteList(id: String) async throws -> (title: String, reminderCount: Int) {
-        guard let calendar = store.calendar(withIdentifier: id) else {
-            throw EventKitError.calendarNotFound(id: id)
-        }
-        guard !isReadOnly(calendar) else {
+    func deleteList(id: String, expectedReminderCount: Int) async throws -> ReminderList {
+        let calendar = try reminderCalendar(id: id)
+        guard calendar.allowsContentModifications else {
             throw EventKitError.readOnlyList(listName: calendar.title)
         }
-
-        let title = calendar.title
-        // Count reminders before deleting
-        let predicate = store.predicateForReminders(in: [calendar])
-        let reminders = try await fetchRemindersRaw(matching: predicate)
-        let count = reminders.count
-
+        // Re-count right before removing, so a list that changed since the guard ran is kept.
+        let reminders = try await fetchRaw(store.predicateForReminders(in: [calendar]))
+        guard reminders.count == expectedReminderCount else {
+            throw RemindersToolError("Nothing was deleted: the list's reminder count changed to \(reminders.count) while deleting. Check the list again with the user.")
+        }
+        let snapshot = mapList(calendar)
         do {
             try store.removeCalendar(calendar, commit: true)
         } catch {
             throw EventKitError.deleteFailed(underlying: error)
         }
-
-        return (title: title, reminderCount: count)
+        return snapshot
     }
 
-    // MARK: - Reminders
+    // MARK: - Reading reminders
 
-    func fetchReminders(listID: String?, includeCompleted: Bool, dueBefore: Date?, dueAfter: Date?, limit: Int) async throws -> [Reminder] {
-        let calendars: [EKCalendar]?
-        if let listID = listID {
-            guard let cal = store.calendar(withIdentifier: listID) else {
-                throw EventKitError.calendarNotFound(id: listID)
-            }
-            calendars = [cal]
+    func fetchIncompleteReminders(listID: String?) async throws -> [Reminder] {
+        let calendars = try listID.map { [try reminderCalendar(id: $0)] }
+        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars)
+        return try await fetchRaw(predicate).map(mapReminder)
+    }
+
+    func fetchCompletedReminders(listID: String?) async throws -> [Reminder] {
+        let calendars = try listID.map { [try reminderCalendar(id: $0)] }
+        let predicate = store.predicateForCompletedReminders(withCompletionDateStarting: nil, ending: nil, calendars: calendars)
+        return try await fetchRaw(predicate).map(mapReminder)
+    }
+
+    func fetchAllReminders(listID: String?) async throws -> [Reminder] {
+        let calendars = try listID.map { [try reminderCalendar(id: $0)] }
+        return try await fetchRaw(store.predicateForReminders(in: calendars)).map(mapReminder)
+    }
+
+    func fetchReminderDetail(id: String) throws -> ReminderDetail {
+        mapDetail(try reminder(id: id))
+    }
+
+    // MARK: - Writing reminders
+
+    func createReminder(_ draft: ReminderDraft) throws -> ReminderDetail {
+        let calendar: EKCalendar
+        if let listID = draft.listID {
+            calendar = try reminderCalendar(id: listID)
+        } else if let defaultCalendar = store.defaultCalendarForNewReminders() {
+            calendar = defaultCalendar
         } else {
-            calendars = nil
+            throw RemindersToolError("There is no default reminder list. Pass list_id or list_name.")
+        }
+        guard calendar.allowsContentModifications else {
+            throw EventKitError.readOnlyList(listName: calendar.title)
         }
 
-        let reminders: [EKReminder]
-        if includeCompleted {
-            let predicate = store.predicateForReminders(in: calendars)
-            reminders = try await fetchRemindersRaw(matching: predicate)
-        } else {
-            let predicate = store.predicateForIncompleteReminders(
-                withDueDateStarting: dueAfter,
-                ending: dueBefore,
-                calendars: calendars
-            )
-            reminders = try await fetchRemindersRaw(matching: predicate)
-        }
-
-        // Apply date filters for the "all reminders" case
-        var filtered = reminders
-        if includeCompleted {
-            if let after = dueAfter {
-                filtered = filtered.filter { r in
-                    guard let due = r.dueDateComponents?.date else { return false }
-                    return due >= after
-                }
-            }
-            if let before = dueBefore {
-                filtered = filtered.filter { r in
-                    guard let due = r.dueDateComponents?.date else { return false }
-                    return due <= before
-                }
-            }
-        }
-
-        // Sort by due date (nil dates last), then by creation date
-        filtered.sort { a, b in
-            let aDate = a.dueDateComponents?.date
-            let bDate = b.dueDateComponents?.date
-            if let ad = aDate, let bd = bDate { return ad < bd }
-            if aDate != nil { return true }
-            if bDate != nil { return false }
-            return (a.creationDate ?? .distantPast) > (b.creationDate ?? .distantPast)
-        }
-
-        return Array(filtered.prefix(limit)).map { mapReminder($0) }
-    }
-
-    func fetchReminderDetail(id: String) async throws -> ReminderDetail {
-        guard let item = store.calendarItem(withIdentifier: id) as? EKReminder else {
-            throw EventKitError.reminderNotFound(id: id)
-        }
-
-        let cal = item.calendar
-        return ReminderDetail(
-            id: item.calendarItemIdentifier,
-            title: item.title ?? "",
-            listID: cal?.calendarIdentifier ?? "",
-            listTitle: cal?.title ?? "",
-            isCompleted: item.isCompleted,
-            completionDate: item.completionDate.map { dateFormatter.string(from: $0) },
-            dueDate: item.dueDateComponents?.date.map { dateFormatter.string(from: $0) },
-            remindDate: item.alarms?.first?.absoluteDate.map { dateFormatter.string(from: $0) },
-            priority: item.priority,
-            priorityLabel: priorityLabel(item.priority),
-            isFlagged: false,
-            notes: item.notes,
-            url: item.url?.absoluteString,
-            isSharedList: cal.map { isReadOnly($0) } ?? false,
-            creationDate: item.creationDate.map { dateFormatter.string(from: $0) },
-            lastModifiedDate: item.lastModifiedDate.map { dateFormatter.string(from: $0) }
-        )
-    }
-
-    func createReminder(
-        title: String,
-        listID: String?,
-        listName: String?,
-        dueDate: Date?,
-        remindDate: Date?,
-        priority: Int,
-        notes: String?,
-        flagged: Bool,
-        url: String?
-    ) throws -> Reminder {
         let reminder = EKReminder(eventStore: store)
-        reminder.title = title
-
-        // Resolve list
-        if let listID = listID {
-            guard let cal = store.calendar(withIdentifier: listID) else {
-                throw EventKitError.calendarNotFound(id: listID)
-            }
-            guard !isReadOnly(cal) else {
-                throw EventKitError.readOnlyList(listName: cal.title)
-            }
-            reminder.calendar = cal
-        } else if let listName = listName {
-            let calendars = store.calendars(for: .reminder)
-            guard let cal = calendars.first(where: { $0.title.lowercased() == listName.lowercased() }) else {
-                throw EventKitError.calendarNotFound(id: listName)
-            }
-            guard !isReadOnly(cal) else {
-                throw EventKitError.readOnlyList(listName: cal.title)
-            }
-            reminder.calendar = cal
-        } else {
-            reminder.calendar = store.defaultCalendarForNewReminders()
+        reminder.calendar = calendar
+        reminder.title = draft.title
+        reminder.dueDateComponents = draft.due?.components
+        if let alarmDate = ReminderAlarmPlanner.alarmForCreate(due: draft.due, remindDate: draft.remindDate) {
+            reminder.addAlarm(EKAlarm(absoluteDate: alarmDate))
         }
-
-        if let dueDate = dueDate {
-            reminder.dueDateComponents = Calendar.current.dateComponents(
-                [.year, .month, .day, .hour, .minute, .second],
-                from: dueDate
-            )
-        }
-        if let remindDate = remindDate {
-            reminder.addAlarm(EKAlarm(absoluteDate: remindDate))
-        } else if let dueDate = dueDate {
-            reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
-        }
-        reminder.priority = priority
-        reminder.notes = notes
-        // Note: isFlagged is not available in EventKit API
-        if let urlString = url, let url = URL(string: urlString) {
-            reminder.url = url
-        }
+        reminder.priority = draft.priority
+        reminder.notes = draft.notes
+        reminder.url = draft.url
 
         do {
             try store.save(reminder, commit: true)
         } catch {
             throw EventKitError.saveFailed(underlying: error)
         }
-
-        return mapReminder(reminder)
+        return mapDetail(reminder)
     }
 
-    func completeReminder(id: String, completed: Bool) throws -> Reminder {
-        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
-            throw EventKitError.reminderNotFound(id: id)
-        }
-        if let cal = reminder.calendar, isReadOnly(cal) {
-            throw EventKitError.readOnlyList(listName: cal.title)
-        }
+    func setCompleted(id: String, completed: Bool) throws -> Reminder {
+        let reminder = try reminder(id: id)
+        try requireWritable(reminder)
+        // Setting isCompleted also sets (true) or clears (false) completionDate.
         reminder.isCompleted = completed
-        do {
-            try store.save(reminder, commit: true)
-        } catch {
-            throw EventKitError.saveFailed(underlying: error)
-        }
+        try save(reminder)
         return mapReminder(reminder)
     }
 
-    func deleteReminder(id: String) throws -> (title: String, listTitle: String) {
-        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
-            throw EventKitError.reminderNotFound(id: id)
-        }
-        if let cal = reminder.calendar, isReadOnly(cal) {
-            throw EventKitError.readOnlyList(listName: cal.title)
-        }
-        let title = reminder.title ?? ""
-        let listTitle = reminder.calendar?.title ?? ""
+    func deleteReminder(id: String) throws -> Reminder {
+        let reminder = try reminder(id: id)
+        try requireWritable(reminder)
+        let snapshot = mapReminder(reminder)
         do {
             try store.remove(reminder, commit: true)
         } catch {
             throw EventKitError.deleteFailed(underlying: error)
         }
-        return (title: title, listTitle: listTitle)
+        return snapshot
     }
 
-    func updateReminder(
-        id: String,
-        title: String?,
-        notes: String?,
-        dueDate: Date?,
-        clearDueDate: Bool,
-        remindDate: Date?,
-        clearRemindDate: Bool,
-        priority: Int?,
-        flagged: Bool?,
-        listID: String?,
-        listName: String?,
-        url: String?,
-        completed: Bool?
-    ) throws -> (reminder: Reminder, updatedFields: [String]) {
-        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
-            throw EventKitError.reminderNotFound(id: id)
-        }
-        if let cal = reminder.calendar, isReadOnly(cal) {
-            throw EventKitError.readOnlyList(listName: cal.title)
-        }
+    func updateReminder(id: String, changes: ReminderChanges) throws -> ReminderUpdateOutcome {
+        let reminder = try reminder(id: id)
+        try requireWritable(reminder)
 
-        var updatedFields: [String] = []
+        // Resolve and check everything that can fail before mutating anything.
+        var destination: EKCalendar?
+        if let listID = changes.destinationListID {
+            let calendar = try reminderCalendar(id: listID)
+            guard calendar.allowsContentModifications else {
+                throw EventKitError.readOnlyList(listName: calendar.title)
+            }
+            destination = calendar
+        }
+        let existingAlarms = reminder.alarms ?? []
+        var oldTimedDue: Date?
+        if case .timed(let date) = ReminderDates.due(from: reminder.dueDateComponents) {
+            oldTimedDue = date
+        }
+        let plan = ReminderAlarmPlanner.planForUpdate(
+            oldTimedDue: oldTimedDue,
+            alarms: existingAlarms.map(alarmInfo),
+            due: changes.due,
+            remind: changes.remind
+        )
 
-        if let title = title {
+        var updated: [String] = []
+        if let title = changes.title {
             reminder.title = title
-            updatedFields.append("title")
+            updated.append("title")
         }
-        if let notes = notes {
-            reminder.notes = notes.isEmpty ? nil : notes
-            updatedFields.append("notes")
+        switch changes.notes {
+        case .unchanged: break
+        case .clear: reminder.notes = nil; updated.append("notes")
+        case .set(let notes): reminder.notes = notes; updated.append("notes")
         }
-        if clearDueDate {
-            reminder.dueDateComponents = nil
-            updatedFields.append("due_date")
-        } else if let dueDate = dueDate {
-            reminder.dueDateComponents = Calendar.current.dateComponents(
-                [.year, .month, .day, .hour, .minute, .second],
-                from: dueDate
-            )
-            updatedFields.append("due_date")
+        switch changes.due {
+        case .unchanged: break
+        case .clear: reminder.dueDateComponents = nil; updated.append("due_date")
+        case .set(let spec): reminder.dueDateComponents = spec.components; updated.append("due_date")
         }
-        if clearRemindDate {
-            reminder.alarms?.forEach { reminder.removeAlarm($0) }
-            updatedFields.append("remind_date")
-        } else if let remindDate = remindDate {
-            reminder.alarms?.forEach { reminder.removeAlarm($0) }
-            reminder.addAlarm(EKAlarm(absoluteDate: remindDate))
-            updatedFields.append("remind_date")
+        if plan.changesAlarms {
+            for (alarm, action) in zip(existingAlarms, plan.actions) {
+                switch action {
+                case .keep:
+                    break
+                case .remove:
+                    reminder.removeAlarm(alarm)
+                case .moveTo(let date):
+                    reminder.removeAlarm(alarm)
+                    reminder.addAlarm(EKAlarm(absoluteDate: date))
+                }
+            }
+            if let add = plan.add {
+                reminder.addAlarm(EKAlarm(absoluteDate: add))
+            }
         }
-        if let priority = priority {
+        if changes.remind != .unchanged || plan.changesAlarms {
+            updated.append("remind_date")
+        }
+        if let priority = changes.priority {
             reminder.priority = priority
-            updatedFields.append("priority")
+            updated.append("priority")
         }
-        // Note: isFlagged is not available in EventKit API
-        _ = flagged
-        if let listID = listID {
-            guard let cal = store.calendar(withIdentifier: listID) else {
-                throw EventKitError.calendarNotFound(id: listID)
-            }
-            reminder.calendar = cal
-            updatedFields.append("list")
-        } else if let listName = listName {
-            let calendars = store.calendars(for: .reminder)
-            guard let cal = calendars.first(where: { $0.title.lowercased() == listName.lowercased() }) else {
-                throw EventKitError.calendarNotFound(id: listName)
-            }
-            reminder.calendar = cal
-            updatedFields.append("list")
+        if let destination {
+            reminder.calendar = destination
+            updated.append("list")
         }
-        if let urlStr = url {
-            reminder.url = urlStr.isEmpty ? nil : URL(string: urlStr)
-            updatedFields.append("url")
-        }
-        if let completed = completed {
-            reminder.isCompleted = completed
-            updatedFields.append("completed")
+        switch changes.url {
+        case .unchanged: break
+        case .clear: reminder.url = nil; updated.append("url")
+        case .set(let url): reminder.url = url; updated.append("url")
         }
 
-        do {
-            try store.save(reminder, commit: true)
-        } catch {
-            throw EventKitError.saveFailed(underlying: error)
-        }
-
-        return (reminder: mapReminder(reminder), updatedFields: updatedFields)
-    }
-
-    func searchReminders(query: String, listID: String?, includeCompleted: Bool) async throws -> [Reminder] {
-        let calendars: [EKCalendar]?
-        if let listID = listID {
-            guard let cal = store.calendar(withIdentifier: listID) else {
-                throw EventKitError.calendarNotFound(id: listID)
-            }
-            calendars = [cal]
-        } else {
-            calendars = nil
-        }
-
-        let predicate = store.predicateForReminders(in: calendars)
-        let allReminders = try await fetchRemindersRaw(matching: predicate)
-        let queryLower = query.lowercased()
-
-        let matched = allReminders.filter { r in
-            if !includeCompleted && r.isCompleted { return false }
-            let titleMatch = r.title?.lowercased().contains(queryLower) ?? false
-            let notesMatch = r.notes?.lowercased().contains(queryLower) ?? false
-            return titleMatch || notesMatch
-        }
-
-        return Array(matched.prefix(100)).map { mapReminder($0) }
+        try save(reminder)
+        return ReminderUpdateOutcome(reminder: mapReminder(reminder), updatedFields: updated, alarmNotes: plan.notes)
     }
 
     // MARK: - Helpers
 
-    /// Wrapper to safely pass non-Sendable EKReminder arrays across isolation boundaries.
-    /// Safe because EventKitStore is an actor and serializes all access.
+    /// Look up a reminder list; refuses ids of event calendars (so a Calendar id can never be
+    /// used to delete or write into an event calendar through these tools).
+    private func reminderCalendar(id: String) throws -> EKCalendar {
+        guard let calendar = store.calendar(withIdentifier: id),
+              calendar.allowedEntityTypes.contains(.reminder) else {
+            throw EventKitError.calendarNotFound(id: id)
+        }
+        return calendar
+    }
+
+    private func reminder(id: String) throws -> EKReminder {
+        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else {
+            throw EventKitError.reminderNotFound(id: id)
+        }
+        return reminder
+    }
+
+    private func requireWritable(_ reminder: EKReminder) throws {
+        if let calendar = reminder.calendar, !calendar.allowsContentModifications {
+            throw EventKitError.readOnlyList(listName: calendar.title)
+        }
+    }
+
+    /// Save, discarding the in-memory changes on failure so a later save of the same (cached)
+    /// object cannot commit them by accident.
+    private func save(_ reminder: EKReminder) throws {
+        do {
+            try store.save(reminder, commit: true)
+        } catch {
+            reminder.rollback()
+            throw EventKitError.saveFailed(underlying: error)
+        }
+    }
+
+    /// The account for a new list: the default reminders list's account, else any account that
+    /// already holds reminder lists, else the local account.
+    private func reminderSourceForNewList() -> EKSource? {
+        if let source = store.defaultCalendarForNewReminders()?.source {
+            return source
+        }
+        if let source = store.sources.first(where: { !$0.calendars(for: .reminder).isEmpty }) {
+            return source
+        }
+        return store.sources.first(where: { $0.sourceType == .local })
+    }
+
+    /// Wrapper to pass non-Sendable EKReminder arrays out of the fetch callback.
+    /// Safe because the objects are only touched inside this actor afterwards.
     private struct UncheckedReminders: @unchecked Sendable {
         let value: [EKReminder]
     }
 
-    private func fetchRemindersRaw(matching predicate: NSPredicate) async throws -> [EKReminder] {
+    private func fetchRaw(_ predicate: NSPredicate) async throws -> [EKReminder] {
         let wrapped: UncheckedReminders = try await withCheckedThrowingContinuation { continuation in
             store.fetchReminders(matching: predicate) { reminders in
-                if let reminders = reminders {
+                if let reminders {
                     continuation.resume(returning: UncheckedReminders(value: reminders))
                 } else {
                     continuation.resume(throwing: EventKitError.fetchFailed(
@@ -438,49 +298,47 @@ actor EventKitStore {
         return wrapped.value
     }
 
+    private func mapList(_ calendar: EKCalendar) -> ReminderList {
+        ReminderList(
+            id: calendar.calendarIdentifier,
+            title: calendar.title,
+            sourceTitle: calendar.source?.title ?? "",
+            isReadOnly: !calendar.allowsContentModifications,
+            isSubscribed: calendar.isSubscribed
+        )
+    }
+
     private func mapReminder(_ r: EKReminder) -> Reminder {
         Reminder(
             id: r.calendarItemIdentifier,
             title: r.title ?? "",
             listID: r.calendar?.calendarIdentifier ?? "",
             listTitle: r.calendar?.title ?? "",
+            listIsReadOnly: r.calendar.map { !$0.allowsContentModifications } ?? false,
             isCompleted: r.isCompleted,
-            completionDate: r.completionDate.map { dateFormatter.string(from: $0) },
-            dueDate: r.dueDateComponents?.date.map { dateFormatter.string(from: $0) },
+            completionDate: r.completionDate,
+            due: ReminderDates.due(from: r.dueDateComponents),
             priority: r.priority,
-            priorityLabel: priorityLabel(r.priority),
-            isFlagged: false,
-            hasNotes: r.notes != nil && !(r.notes?.isEmpty ?? true),
-            creationDate: r.creationDate.map { dateFormatter.string(from: $0) }
+            notes: r.notes,
+            isRecurring: r.hasRecurrenceRules,
+            creationDate: r.creationDate
         )
     }
 
-    private func priorityLabel(_ priority: Int) -> String {
-        switch priority {
-        case 1...4: return "high"
-        case 5: return "medium"
-        case 6...9: return "low"
-        default: return "none"
-        }
+    private func mapDetail(_ r: EKReminder) -> ReminderDetail {
+        ReminderDetail(
+            reminder: mapReminder(r),
+            url: r.url?.absoluteString,
+            alarms: (r.alarms ?? []).map(alarmInfo),
+            lastModifiedDate: r.lastModifiedDate
+        )
     }
 
-    private func isReadOnly(_ calendar: EKCalendar) -> Bool {
-        !calendar.allowsContentModifications
-    }
-
-    private func defaultReminderSource() -> EKSource? {
-        // Prefer iCloud, then local
-        if let icloud = store.sources.first(where: { $0.sourceType == .calDAV }) {
-            return icloud
-        }
-        return store.sources.first(where: { $0.sourceType == .local })
-    }
-
-    private func hexColor(from cgColor: CGColor) -> String? {
-        guard let components = cgColor.components, components.count >= 3 else { return nil }
-        let r = Int(components[0] * 255)
-        let g = Int(components[1] * 255)
-        let b = Int(components[2] * 255)
-        return String(format: "#%02X%02X%02X", r, g, b)
+    private func alarmInfo(_ alarm: EKAlarm) -> ReminderAlarmInfo {
+        ReminderAlarmInfo(
+            absoluteDate: alarm.absoluteDate,
+            relativeOffset: alarm.relativeOffset,
+            isLocationBased: alarm.structuredLocation != nil || alarm.proximity != .none
+        )
     }
 }
