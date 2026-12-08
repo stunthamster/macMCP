@@ -1,4 +1,4 @@
-struct CalendarInfo: Sendable {
+struct CalendarInfo: Sendable, Equatable {
     let id: String
     let title: String
     let color: String?

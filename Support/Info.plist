@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.stunthamster.macmcp</string>
+	<key>CFBundleName</key>
+	<string>MacMCP</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.3.0</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>27.0</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>MacMCP lets Claude read and manage your reminders when you ask it to.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>MacMCP lets Claude read and manage your calendar events when you ask it to.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>MacMCP lets Claude read and organise your email in Mail when you ask it to.</string>
+</dict>
+</plist>

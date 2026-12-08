@@ -1,65 +1,54 @@
 import Foundation
 
-extension InputValidation {
-    /// Validate an EventKit calendar or reminder ID (opaque UUID-like string).
-    static func validateCalendarID(_ value: String, parameter: String) throws {
-        guard value.count >= 1 && value.count <= 200 else {
-            throw ValidationError.tooLong(parameter: parameter, maxLength: 200)
-        }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-:/=+"))
-        for scalar in value.unicodeScalars {
-            guard allowed.contains(scalar) else {
-                throw ValidationError.containsControlCharacters(parameter: parameter)
-            }
-        }
-    }
+// `validateCalendarID`, `validateNotes`, `validateURL` and date parsing are shared with Calendar
+// and live in Shared/. Reminders-specific rules are namespaced here to avoid clashing with
+// other domains' `InputValidation` extensions.
 
-    /// Validate a reminder title.
-    static func validateReminderTitle(_ value: String, parameter: String = "title") throws {
+enum ReminderValidation {
+    typealias ValidationError = InputValidation.ValidationError
+
+    static let maxTitleLength = 1000
+    static let maxListNameLength = 500
+
+    /// A reminder title: not blank, single line, at most `maxTitleLength` characters.
+    static func title(_ value: String, parameter: String = "title") throws {
         guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ValidationError.containsControlCharacters(parameter: parameter)
+            throw ValidationError.empty(parameter: parameter)
         }
-        try validateString(value, parameter: parameter, maxLength: 1000)
+        try InputValidation.validateString(value, parameter: parameter, maxLength: maxTitleLength)
     }
 
-    /// Validate reminder notes — allows newlines but rejects other control characters.
-    static func validateNotes(_ value: String, parameter: String = "notes") throws {
-        guard value.count <= 10_000 else {
-            throw ValidationError.tooLong(parameter: parameter, maxLength: 10_000)
+    /// A list name (for create or lookup): not blank, single line, at most `maxListNameLength`.
+    static func listName(_ value: String, parameter: String) throws {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ValidationError.empty(parameter: parameter)
         }
-        for scalar in value.unicodeScalars {
-            // Allow newline (0x0A) and carriage return (0x0D)
-            if scalar.value == 0x0A || scalar.value == 0x0D { continue }
-            if scalar.value < 0x20 {
-                throw ValidationError.containsControlCharacters(parameter: parameter)
-            }
-            if scalar.value == 0x7F {
-                throw ValidationError.containsControlCharacters(parameter: parameter)
-            }
-            if scalar.value >= 0x80 && scalar.value <= 0x9F {
-                throw ValidationError.containsControlCharacters(parameter: parameter)
-            }
+        try InputValidation.validateString(value, parameter: parameter, maxLength: maxListNameLength)
+    }
+
+    // MARK: Priority
+
+    static let priorityValues = ["none", "low", "medium", "high"]
+
+    /// Map a priority name to the EventKit value (none 0, high 1, medium 5, low 9).
+    /// Case-insensitive; anything else is rejected.
+    static func priority(_ value: String, parameter: String = "priority") throws -> Int {
+        switch value.lowercased() {
+        case "none": return 0
+        case "high": return 1
+        case "medium": return 5
+        case "low": return 9
+        default: throw ValidationError.invalidValue(parameter: parameter, allowed: priorityValues)
         }
     }
 
-    /// Validate an ISO 8601 date string and return the parsed Date.
-    static func validateAndParseDate(_ value: String, parameter: String) throws -> Date {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) {
-            return date
+    /// EventKit priority 0…9 to a name (1–4 high, 5 medium, 6–9 low, otherwise none).
+    static func priorityLabel(_ priority: Int) -> String {
+        switch priority {
+        case 1...4: return "high"
+        case 5: return "medium"
+        case 6...9: return "low"
+        default: return "none"
         }
-        // Try without fractional seconds
-        formatter.formatOptions = [.withInternetDateTime]
-        if let date = formatter.date(from: value) {
-            return date
-        }
-        // Try date-only (e.g., "2026-03-15")
-        let dateOnly = ISO8601DateFormatter()
-        dateOnly.formatOptions = [.withFullDate, .withDashSeparatorInDate]
-        if let date = dateOnly.date(from: value) {
-            return date
-        }
-        throw ValidationError.containsControlCharacters(parameter: parameter)
     }
 }

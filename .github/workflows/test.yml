@@ -6,30 +6,64 @@ on:
   pull_request:
     branches: [main]
 
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Xcode on the runner image to build with (selected via DEVELOPER_DIR below). Must match an
+  # /Applications/Xcode_<version>.app on the image; see the image README linked at `runs-on`.
+  XCODE_VERSION: "27.2"
+
+defaults:
+  run:
+    # Every `run:` step: no profile/rc files, exit on error, unset variables and pipe failures.
+    shell: bash --noprofile --norc -euo pipefail {0}
+
 jobs:
   build-and-test:
     name: Build & Test
-    runs-on: macos-15
+    # Package.swift targets macOS 27 only and the product is Apple silicon only.
+    # `xcode-27` is GitHub's hosted arm64 image running macOS 27 with Xcode 27.x (macOS 27 SDK):
+    # https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+    # Keep in sync with release.yml.
+    runs-on: xcode-27
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          app="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::$app is not installed on this runner image. Installed:"
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Cache SPM dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .build/repositories
             .build/artifacts
-          key: ${{ runner.os }}-spm-${{ hashFiles('Package.resolved') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-spm-${{ hashFiles('Package.resolved') }}
           restore-keys: |
-            ${{ runner.os }}-spm-
+            ${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-spm-
 
-      - name: Show Swift version
-        run: swift --version
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
 
       - name: Build
         run: swift build
@@ -38,13 +72,10 @@ jobs:
         run: swift test
 
       - name: Build release
-        run: swift build -c release
-
-      - name: Smoke test - verify each mode starts
         run: |
-          # Each mode should start, wait for MCP input on stdin, then exit on EOF
-          # Exit code 0 or timeout (142) both indicate successful startup
-          for mode in mail reminders calendar; do
-            echo "Testing mode: $mode"
-            timeout 3 .build/release/MacMCP $mode < /dev/null 2>&1 || true
-          done
+          swift build -c release --arch arm64
+          bin_dir="$(swift build -c release --arch arm64 --show-bin-path)"
+          echo "MACMCP_BIN=$bin_dir/MacMCP" >> "$GITHUB_ENV"
+
+      - name: Smoke test
+        run: bash .github/scripts/smoke-test.sh "$MACMCP_BIN"
